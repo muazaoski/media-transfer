@@ -4,6 +4,28 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Media Transfer</title>
+    <script>
+        // Kept in old-style JS on purpose: if the main script can't run on this
+        // iPhone's Safari, this still shows the error and sends it to the PC.
+        window.__report = function (msg) {
+            try {
+                if (navigator.sendBeacon) navigator.sendBeacon('/api/log', String(msg));
+                else { var x = new XMLHttpRequest(); x.open('POST', '/api/log'); x.send(String(msg)); }
+            } catch (_) {}
+        };
+        window.__showError = function (msg) {
+            window.__report(msg + ' | ' + navigator.userAgent);
+            var s = document.getElementById('status');
+            if (s) { s.className = 'status error'; s.textContent = msg; s.style.display = 'block'; }
+        };
+        window.addEventListener('error', function (e) {
+            window.__showError('Page error: ' + (e.message || 'unknown') + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+            var r = e.reason;
+            window.__showError('Page error: ' + (r && r.message ? r.message : String(r)));
+        });
+    </script>
     <style>
         * {
             margin: 0;
@@ -108,7 +130,26 @@
             font-size: 0.9em;
         }
 
+        /* Hidden but still in the layout: iOS Safari is more reliable with a
+           <label for> tapping a real input than with input.click() on display:none. */
         input[type="file"] {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            opacity: 0;
+            overflow: hidden;
+            pointer-events: none;
+        }
+
+        label.btn {
+            display: inline-block;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .waiting-note {
+            color: #ffb74d;
+            font-size: 0.85em;
+            margin-top: 15px;
             display: none;
         }
 
@@ -479,10 +520,11 @@
             <div class="upload-area" id="uploadArea">
                 <h2>Select Files</h2>
                 <p>Choose media files to upload</p>
-                <input type="file" id="fileInput" accept="image/*,video/*,image/heic,image/heif" multiple>
-                <button class="btn" id="chooseBtn">
-                    Choose Files
-                </button>
+                <input type="file" id="fileInput" accept="image/*,video/*" multiple>
+                <label class="btn" id="chooseBtn" for="fileInput">Choose Files</label>
+                <div class="waiting-note" id="waitingNote">
+                    Waiting for your selection… If items are in iCloud, iPhone downloads the full originals first.
+                </div>
             </div>
 
             <p class="tip" id="tip">
@@ -561,15 +603,6 @@
         </div>
     </div>
 
-    <!-- Shown while the iPhone picker prepares (downloads iCloud originals) -->
-    <div class="modal" id="pickerModal">
-        <div class="modal-content" style="text-align: center;">
-            <div class="spinner"></div>
-            <p><strong>Waiting for your selection…</strong></p>
-            <p>If items are in iCloud, iPhone downloads the full originals before handing them over. Big videos can take a while.</p>
-            <button class="nav-btn" onclick="closeModal('pickerModal')">Hide</button>
-        </div>
-    </div>
 
     <!-- About Modal -->
     <div class="modal" id="aboutModal">
@@ -728,6 +761,10 @@
                 item.el = el;
             }
             const el = item.el;
+            if (item.state === 'error' && item.reportedNote !== item.note) {
+                item.reportedNote = item.note;
+                window.__report(`${item.name} failed: ${item.note}`);
+            }
             el.className = 'file-item ' + item.state;
             el.querySelector('.file-name').textContent = item.name;   // textContent: names are never parsed as HTML
             let meta = formatFileSize(item.size);
@@ -958,28 +995,54 @@
         }
 
         uploadBtn.addEventListener('click', () => {
-            queue.filter(i => i.state === 'selected').forEach(i => { i.state = 'waiting'; render(i); });
+            const picked = queue.filter(i => i.state === 'selected');
+            window.__report(`Upload tapped for ${picked.length} file(s)`);
+            picked.forEach(i => { i.state = 'waiting'; render(i); });
             run();
         });
 
         // ---------- choosing files ----------
+        // The label opens the picker natively. While it's open, show a note: iPhone may be
+        // downloading iCloud originals ("Preparing…") before it hands the files over.
         $('chooseBtn').addEventListener('click', () => {
             pickerOpen = true;
-            fileInput.click();
-            // The picker sheet covers the page. This hint shows behind it while iPhone prepares iCloud items.
-            setTimeout(() => { if (pickerOpen) $('pickerModal').classList.add('show'); }, 400);
+            $('waitingNote').style.display = 'block';
+            window.__report('Choose Files tapped');
         });
 
-        fileInput.addEventListener('change', () => {
+        // Take whatever the input holds now. Called from "change", and as a fallback when
+        // Safari comes back from the picker, because some iOS versions skip "change".
+        function takePicked(source) {
+            const files = Array.from(fileInput.files || []);
+            if (!files.length) return;   // already taken by an earlier event, or nothing chosen
             pickerOpen = false;
-            closeModal('pickerModal');
-            addFiles(Array.from(fileInput.files || []));
+            $('waitingNote').style.display = 'none';
+            const mb = files.reduce((a, f) => a + f.size, 0) / 1048576;
+            window.__report(`Picked ${files.length} file(s) via ${source}, ${mb.toFixed(1)} MB: ${files.slice(0, 5).map(f => f.name).join(', ')}`);
+            addFiles(files);
             fileInput.value = '';
-        });
+        }
+
+        fileInput.addEventListener('change', () => takePicked('change'));
+        fileInput.addEventListener('input', () => takePicked('input'));
 
         fileInput.addEventListener('cancel', () => {
-            pickerOpen = false;
-            closeModal('pickerModal');
+            takePicked('cancel');
+            if (!fileInput.files || !fileInput.files.length) {
+                pickerOpen = false;
+                $('waitingNote').style.display = 'none';
+            }
+        });
+
+        // Back from the picker without a change event: look a few times, since
+        // iCloud items can arrive a bit after the sheet closes.
+        function checkAfterPicker() {
+            if (!pickerOpen) return;
+            [300, 1500, 4000].forEach(ms => setTimeout(() => { if (pickerOpen) takePicked('focus'); }, ms));
+        }
+        window.addEventListener('focus', checkAfterPicker);
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') checkAfterPicker();
         });
 
         uploadArea.addEventListener('dragover', (e) => {

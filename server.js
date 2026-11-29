@@ -166,12 +166,41 @@ function createStore(uploadsDir) {
   return { probe, writeChunk, stats };
 }
 
-function createApp({ uploadsDir }) {
+function createApp({ uploadsDir, log = false }) {
   fs.mkdirSync(uploadsDir, { recursive: true });
   const store = createStore(uploadsDir);
   const app = express();
 
-  app.use(express.static(path.join(__dirname, 'public')));
+  // One line per request from the phone, so problems are visible in the server window.
+  if (log) {
+    app.use((req, res, next) => {
+      const start = Date.now();
+      res.on('finish', () => {
+        if (['/stats', '/api/log', '/favicon.ico'].includes(req.path)) return;
+        const who = (req.ip || '').replace(/^::ffff:/, '');
+        let what = req.path;
+        if (req.path === '/api/hello') what = 'page script running';
+        if (req.path === '/api/probe') what = `check  ${req.query.name} (${(Number(req.query.size) / 1048576).toFixed(1)} MB)`;
+        else if (req.path.startsWith('/api/upload/')) what = `chunk  @ ${(Number(req.query.offset) / 1048576).toFixed(1)} MB`;
+        console.log(`${new Date().toLocaleTimeString()}  ${who}  ${req.method} ${what} -> ${res.statusCode} (${Date.now() - start} ms)`);
+      });
+      next();
+    });
+  }
+
+  // Always revalidate the page so phones never keep running an old copy.
+  app.use(express.static(path.join(__dirname, 'public'), {
+    setHeaders: (res, file) => {
+      if (file.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
+    },
+  }));
+
+  // Errors reported by the page (the phone has no console we can see).
+  app.post('/api/log', express.text({ type: () => true, limit: '8kb' }), (req, res) => {
+    const who = (req.ip || '').replace(/^::ffff:/, '');
+    console.log(`${new Date().toLocaleTimeString()}  ${who}  📱 ${String(req.body || '').slice(0, 1000)}`);
+    res.json({ ok: true });
+  });
 
   app.get('/api/hello', (req, res) => {
     res.json({ app: 'media-transfer', pc: os.hostname(), chunk: CHUNK });
@@ -230,7 +259,7 @@ function fallbackIP() {
 
 if (require.main === module) {
   const uploadsDir = process.env.UPLOAD_DIR ? path.resolve(process.env.UPLOAD_DIR) : path.join(__dirname, 'uploads');
-  const app = createApp({ uploadsDir });
+  const app = createApp({ uploadsDir, log: true });
   app.listen(PORT, '0.0.0.0', async () => {
     const localIP = await getLocalIP();
     console.log('\n===========================================');
