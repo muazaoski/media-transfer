@@ -39,7 +39,9 @@ The batch file will:
 
 5. **Click "Upload Files"** to transfer them to your PC
 
-6. **Files will be saved** to `G:\Iphone Media Transfer\uploads`
+6. **Files will be saved** to the `uploads` folder next to `server.js`, with their original names. To save somewhere else, set `UPLOAD_DIR` before starting, e.g. `set UPLOAD_DIR=G:\Iphone Media Transfer\uploads`.
+
+Keep the page open until the upload finishes. If the connection drops or Safari goes to the background, the upload pauses and continues from where it stopped when you come back.
 
 ## Features
 
@@ -49,8 +51,11 @@ The batch file will:
 ✅ NO file size limits - upload files of ANY size
 ✅ NO file count limits - transfer your entire library
 ✅ Supports photos and videos
+✅ **Resumes** interrupted uploads (Wi-Fi drop, Safari in the background) from the last byte received
+✅ **Skips duplicates**: files already on the PC aren't sent again
+✅ **Waits for iCloud**: shows a "Preparing" screen while iPhone downloads full originals, and retries if a file isn't readable yet
 ✅ Drag and drop support
-✅ Real-time upload progress
+✅ Real-time progress per file, with speed and time left
 ✅ Mobile-friendly interface
 ✅ No cloud services - direct PC transfer
 ✅ MAXIMUM POWER MODE ACTIVATED ⚡
@@ -63,9 +68,15 @@ The batch file will:
 - Try using the exact IP address shown in the terminal
 
 **Uploads failing?**
-- Check if you have enough disk space on G: drive
+- Check if you have enough disk space on the drive you save to
 - Ensure the uploads folder has write permissions
-- Try smaller batches of files
+- Tap **Retry** on the failed file; it continues from where it stopped
+
+## How It Works
+
+Each file is checked first: the page sends its first and last 64 KB, and the server fingerprints them. If that file was received before and is still on the PC, it's skipped. Otherwise it's sent in 4 MB chunks to `uploads/.media-transfer/partial/` and moved into `uploads/` when the last chunk arrives and the fingerprint checks out. If the connection drops, the page asks the server how much it has and continues from there.
+
+Run the tests with `npm test`.
 
 ## Security Note
 

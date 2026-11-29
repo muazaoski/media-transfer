@@ -365,6 +365,101 @@
         .modal-content strong {
             color: #e0e0e0;
         }
+
+        .connection {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            color: #666;
+            font-size: 0.85em;
+            margin-top: 12px;
+        }
+
+        .dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #444;
+        }
+
+        .dot.on { background: #66bb6a; }
+        .dot.off { background: #ef5350; }
+
+        .tip {
+            color: #666;
+            font-size: 0.85em;
+            line-height: 1.6;
+            margin-top: 20px;
+            text-align: center;
+        }
+
+        .file-item {
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .file-item .item-progress {
+            flex-basis: 100%;
+            height: 3px;
+            background: #1a1a1a;
+            border-radius: 2px;
+            overflow: hidden;
+        }
+
+        .file-item .item-progress div {
+            height: 100%;
+            width: 0%;
+            background: #ffffff;
+            transition: width 0.3s ease;
+        }
+
+        .file-item.done .item-progress div,
+        .file-item.skipped .item-progress div {
+            background: #66bb6a;
+        }
+
+        .badge {
+            font-size: 0.8em;
+            padding: 3px 10px;
+            border-radius: 99px;
+            border: 1px solid #2a2a2a;
+            color: #888;
+            white-space: nowrap;
+        }
+
+        .badge.uploading, .badge.checking { color: #ffffff; }
+        .badge.done { color: #66bb6a; border-color: #2e4f2e; }
+        .badge.paused, .badge.waiting-icloud { color: #ffb74d; border-color: #4f3e2e; }
+        .badge.error { color: #ef5350; border-color: #4f2e2e; }
+
+        .item-action {
+            background: none;
+            border: none;
+            color: #e0e0e0;
+            text-decoration: underline;
+            font-size: 0.85em;
+            cursor: pointer;
+        }
+
+        .summary {
+            color: #888;
+            font-size: 0.85em;
+            text-align: center;
+            display: none;
+        }
+
+        .spinner {
+            width: 26px;
+            height: 26px;
+            border: 2px solid #2a2a2a;
+            border-top-color: #ffffff;
+            border-radius: 50%;
+            margin: 0 auto 20px;
+            animation: spin 0.9s linear infinite;
+        }
+
+        @keyframes spin { to { transform: rotate(360deg); } }
     </style>
 </head>
 <body>
@@ -372,6 +467,7 @@
         <div class="header">
             <h1>Media Transfer</h1>
             <p>Transfer photos and videos from your device</p>
+            <div class="connection"><span class="dot" id="dot"></span><span id="conn">Connecting…</span></div>
         </div>
 
         <div class="nav-buttons">
@@ -383,17 +479,23 @@
             <div class="upload-area" id="uploadArea">
                 <h2>Select Files</h2>
                 <p>Choose media files to upload</p>
-                <input type="file" id="fileInput" accept="image/*,video/*" multiple>
-                <button class="btn" onclick="document.getElementById('fileInput').click()">
+                <input type="file" id="fileInput" accept="image/*,video/*,image/heic,image/heif" multiple>
+                <button class="btn" id="chooseBtn">
                     Choose Files
                 </button>
             </div>
+
+            <p class="tip" id="tip">
+                Photos stored in iCloud are downloaded at full quality first (iPhone shows “Preparing…”).
+                Keep this page open until the upload finishes. If it gets interrupted, it continues where it left off.
+            </p>
 
             <div class="file-list" id="fileList"></div>
 
             <div class="progress-bar" id="progressBar">
                 <div class="progress-fill" id="progressFill"></div>
             </div>
+            <div class="summary" id="summary"></div>
 
             <button class="btn" id="uploadBtn" style="width: 100%; margin-top: 20px; display: none;">
                 Upload Files
@@ -453,8 +555,19 @@
                 <li><strong>Open Browser</strong> - Access this page from your mobile device</li>
                 <li><strong>Select Files</strong> - Click "Choose Files" and select photos or videos</li>
                 <li><strong>Upload</strong> - Click "Upload Files" to transfer them to your PC</li>
-                <li><strong>Done</strong> - Files are saved in /uploads folder</li>
+                <li><strong>Done</strong> - Files are saved in the uploads folder next to server.js</li>
             </ol>
+            <p style="margin-top: 15px;">Files already on the PC are skipped. If the connection drops or Safari is closed, open this page again and upload. Files continue from where they stopped.</p>
+        </div>
+    </div>
+
+    <!-- Shown while the iPhone picker prepares (downloads iCloud originals) -->
+    <div class="modal" id="pickerModal">
+        <div class="modal-content" style="text-align: center;">
+            <div class="spinner"></div>
+            <p><strong>Waiting for your selection…</strong></p>
+            <p>If items are in iCloud, iPhone downloads the full originals before handing them over. Big videos can take a while.</p>
+            <button class="nav-btn" onclick="closeModal('pickerModal')">Hide</button>
         </div>
     </div>
 
@@ -473,58 +586,402 @@
     </div>
 
     <script>
-        const fileInput = document.getElementById('fileInput');
-        const uploadArea = document.getElementById('uploadArea');
-        const fileList = document.getElementById('fileList');
-        const uploadBtn = document.getElementById('uploadBtn');
-        const progressBar = document.getElementById('progressBar');
-        const progressFill = document.getElementById('progressFill');
-        const status = document.getElementById('status');
-        const selectedCount = document.getElementById('selectedCount');
-        let selectedFiles = [];
+        // Upload queue: each file is checked against the PC first (skip duplicates),
+        // then sent in 4 MB chunks. A dropped connection or a backgrounded Safari
+        // just pauses the file; it continues from the server's offset afterwards.
+        const SAMPLE = 64 * 1024;           // must match SAMPLE in server.js
+        let CHUNK = 4 * 1024 * 1024;
+        const MAX_NET_RETRIES = 30;         // several minutes of backoff before giving up
+        const MAX_READ_RETRIES = 6;
+
+        const $ = (id) => document.getElementById(id);
+        const fileInput = $('fileInput');
+        const uploadArea = $('uploadArea');
+        const fileList = $('fileList');
+        const uploadBtn = $('uploadBtn');
+        const progressBar = $('progressBar');
+        const progressFill = $('progressFill');
+        const summary = $('summary');
+        const status = $('status');
+        const selectedCount = $('selectedCount');
+
+        const queue = [];
+        let running = false;
+        let connected = false;
+        let pickerOpen = false;
+        let wakeLock = null;
+        let sleepers = [];
+        const rate = { bytes: 0, t: performance.now(), value: 0 };
 
         // Modal functions
-        function openHowTo() {
-            document.getElementById('howToModal').classList.add('show');
-        }
+        function openHowTo() { $('howToModal').classList.add('show'); }
+        function openAbout() { $('aboutModal').classList.add('show'); }
+        function closeModal(modalId) { $(modalId).classList.remove('show'); }
 
-        function openAbout() {
-            document.getElementById('aboutModal').classList.add('show');
-        }
-
-        function closeModal(modalId) {
-            document.getElementById(modalId).classList.remove('show');
-        }
-
-        // Close modal on background click
         document.querySelectorAll('.modal').forEach(modal => {
             modal.addEventListener('click', (e) => {
-                if (e.target === modal) {
-                    modal.classList.remove('show');
-                }
+                if (e.target === modal) modal.classList.remove('show');
             });
         });
 
-        // Load stats
+        // ---------- helpers ----------
+        function formatFileSize(bytes) {
+            if (bytes === 0) return '0 Bytes';
+            const k = 1024;
+            const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+            const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
+            return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
+        }
+
+        function formatTime(s) {
+            if (s < 60) return Math.ceil(s) + ' s';
+            if (s < 3600) return Math.round(s / 60) + ' min';
+            return (s / 3600).toFixed(1) + ' h';
+        }
+
+        // Sleep that ends early when the page is visible again or the network returns.
+        function sleep(ms) {
+            return new Promise((resolve) => {
+                const t = setTimeout(done, ms);
+                function done() { clearTimeout(t); sleepers = sleepers.filter(f => f !== done); resolve(); }
+                sleepers.push(done);
+            });
+        }
+        const wakeAll = () => sleepers.slice().forEach(f => f());
+
+        class NetError extends Error {}
+        class ReadError extends Error {}
+
+        async function api(method, url, body) {
+            let res;
+            try {
+                res = await fetch(url, { method, body, cache: 'no-store' });
+            } catch (_) {
+                throw new NetError('PC unreachable');
+            }
+            if (!connected) checkConnection();
+            let data = {};
+            try { data = await res.json(); } catch (_) {}
+            return { ok: res.ok, status: res.status, data };
+        }
+
+        async function readBlob(blob) {
+            try {
+                return await blob.arrayBuffer();
+            } catch (e) {
+                throw new ReadError(e && e.message ? e.message : 'read failed');
+            }
+        }
+
+        async function checkConnection() {
+            try {
+                const r = await fetch('/api/hello', { cache: 'no-store' });
+                const d = await r.json();
+                if (d.chunk) CHUNK = d.chunk;
+                $('dot').className = 'dot on';
+                $('conn').textContent = 'Connected to ' + d.pc;
+                connected = true;
+            } catch (_) {
+                $('dot').className = 'dot off';
+                $('conn').textContent = "Can't reach the PC. Is it on the same Wi-Fi?";
+                connected = false;
+            }
+        }
+
         async function loadStats() {
             try {
-                const response = await fetch('/stats');
-                const data = await response.json();
-                document.getElementById('totalFiles').textContent = data.totalFiles;
+                const data = await (await fetch('/stats', { cache: 'no-store' })).json();
+                $('totalFiles').textContent = data.totalFiles;
             } catch (error) {
                 console.error('Failed to load stats:', error);
             }
         }
 
-        loadStats();
+        async function keepAwake(on) {
+            if (!('wakeLock' in navigator)) return;   // needs HTTPS; on plain LAN http the tip covers it
+            try {
+                if (on && !wakeLock) {
+                    wakeLock = await navigator.wakeLock.request('screen');
+                    wakeLock.addEventListener('release', () => { wakeLock = null; });
+                } else if (!on && wakeLock) {
+                    await wakeLock.release();
+                    wakeLock = null;
+                }
+            } catch (_) {}
+        }
 
-        // File selection
-        fileInput.addEventListener('change', (e) => {
-            selectedFiles = Array.from(e.target.files);
-            displayFiles();
+        // ---------- rendering ----------
+        const LABEL = {
+            selected: 'Ready', waiting: 'Queued', checking: 'Checking', 'waiting-icloud': 'Waiting for iPhone',
+            uploading: 'Sending', paused: 'Reconnecting', done: 'Sent', skipped: 'Already on PC', error: 'Failed'
+        };
+
+        function render(item) {
+            if (!item.el) {
+                const el = document.createElement('div');
+                el.className = 'file-item';
+                el.innerHTML = '<div class="file-info"><div class="file-name"></div><div class="file-size"></div></div>' +
+                    '<button class="item-action" hidden></button><span class="badge"></span>' +
+                    '<div class="item-progress"><div></div></div>';
+                el.querySelector('.item-action').addEventListener('click', () => onItemAction(item));
+                fileList.appendChild(el);
+                item.el = el;
+            }
+            const el = item.el;
+            el.className = 'file-item ' + item.state;
+            el.querySelector('.file-name').textContent = item.name;   // textContent: names are never parsed as HTML
+            let meta = formatFileSize(item.size);
+            if (item.state === 'uploading' || item.state === 'paused') {
+                meta = formatFileSize(item.offset) + ' of ' + formatFileSize(item.size);
+            }
+            if (item.note) meta += ' · ' + item.note;
+            el.querySelector('.file-size').textContent = meta;
+            const badge = el.querySelector('.badge');
+            badge.className = 'badge ' + item.state;
+            badge.textContent = LABEL[item.state] || item.state;
+            const action = el.querySelector('.item-action');
+            action.hidden = !(item.state === 'error' || item.state === 'paused');
+            action.textContent = item.state === 'error' ? 'Retry' : 'Skip';
+            const pct = item.state === 'skipped' ? 100 : (item.size ? item.offset / item.size * 100 : (item.state === 'done' ? 100 : 0));
+            el.querySelector('.item-progress').style.display = item.state === 'selected' ? 'none' : '';
+            el.querySelector('.item-progress div').style.width = pct + '%';
+            renderSummary();
+        }
+
+        function renderSummary() {
+            const count = (s) => queue.filter(i => i.state === s).length;
+            const pending = count('selected');
+            selectedCount.textContent = queue.length;
+            uploadBtn.style.display = pending && !running ? 'block' : 'none';
+            uploadBtn.textContent = pending === 1 ? 'Upload 1 File' : `Upload ${pending} Files`;
+
+            const active = queue.filter(i => i.state !== 'selected');
+            progressBar.style.display = active.length ? 'block' : 'none';
+            summary.style.display = active.length ? 'block' : 'none';
+            if (!active.length) return;
+            const total = active.reduce((a, i) => a + i.size, 0);
+            const sent = active.reduce((a, i) => a + (i.state === 'skipped' ? i.size : i.offset), 0);
+            const finished = count('done') + count('skipped');
+            const parts = [`${finished} of ${active.length} done`];
+            if (count('skipped')) parts.push(`${count('skipped')} already on PC`);
+            if (count('error')) parts.push(`${count('error')} failed`);
+            parts.push(`${formatFileSize(sent)} / ${formatFileSize(total)}`);
+            const left = total - sent;
+            if (running && rate.value > 0 && left > 0) {
+                parts.push(`${formatFileSize(rate.value)}/s, ~${formatTime(left / rate.value)} left`);
+            }
+            summary.textContent = parts.join(' · ');
+            progressFill.style.width = (total ? sent / total * 100 : 100) + '%';
+        }
+
+        function trackRate(bytes) {
+            rate.bytes += bytes;
+            const now = performance.now();
+            const dt = (now - rate.t) / 1000;
+            if (dt >= 1) {
+                const inst = rate.bytes / dt;
+                rate.value = rate.value ? rate.value * 0.6 + inst * 0.4 : inst;
+                rate.bytes = 0;
+                rate.t = now;
+            }
+        }
+
+        function setStatus(kind, text) {
+            status.className = kind ? 'status ' + kind : 'status';
+            status.textContent = text || '';
+            status.style.display = kind ? 'block' : 'none';
+        }
+
+        function onItemAction(item) {
+            if (item.state === 'error') {
+                item.state = 'waiting';
+                item.note = '';
+                render(item);
+                run();
+            } else if (item.state === 'paused') {
+                item.skip = true;
+                wakeAll();
+            }
+        }
+
+        // ---------- transfer ----------
+        async function probe(item) {
+            const size = item.size;
+            const headEnd = Math.min(size, SAMPLE);
+            const tailStart = Math.max(headEnd, size - SAMPLE);
+            const head = await readBlob(item.file.slice(0, headEnd));
+            const tail = await readBlob(item.file.slice(tailStart, size));
+            const q = new URLSearchParams({ name: item.name, size, headLen: head.byteLength });
+            const r = await api('POST', '/api/probe?' + q, new Blob([head, tail]));
+            if (!r.ok) throw new Error(r.data.error || `PC refused the file (${r.status})`);
+            return r.data;
+        }
+
+        async function transfer(item) {
+            item.state = 'checking';
+            render(item);
+            const p = await probe(item);
+            if (p.status === 'exists') {
+                item.state = 'skipped';
+                item.offset = item.size;
+                item.note = '';
+                render(item);
+                return;
+            }
+            item.id = p.id;
+            item.offset = p.offset;
+            item.state = 'uploading';
+            item.note = p.offset ? 'resumed' : '';
+            render(item);
+
+            for (;;) {
+                const end = Math.min(item.size, item.offset + CHUNK);
+                const buf = await readBlob(item.file.slice(item.offset, end));
+                const r = await api('PUT', `/api/upload/${item.id}?offset=${item.offset}`, buf);
+                if (r.status === 409) {                 // PC has a different offset: continue from its offset
+                    item.offset = r.data.offset || 0;
+                    continue;
+                }
+                if (r.status === 422) {                 // data check failed: start this file again
+                    item.note = 'retrying (data check failed)';
+                    return transfer(item);
+                }
+                if (r.status === 404) return transfer(item);   // partial upload gone: probe again
+                if (!r.ok) throw new Error(r.data.error || `upload failed (${r.status})`);
+                trackRate(r.data.offset - item.offset);
+                item.offset = r.data.offset;
+                item.note = '';
+                render(item);
+                if (r.data.done) break;
+            }
+            item.state = 'done';
+            item.offset = item.size;
+            render(item);
+        }
+
+        async function processItem(item) {
+            let netTries = 0;
+            let readTries = 0;
+            for (;;) {
+                if (item.skip) {
+                    item.skip = false;
+                    item.state = 'error';
+                    item.note = 'skipped';
+                    render(item);
+                    return;
+                }
+                try {
+                    await transfer(item);
+                    return;
+                } catch (e) {
+                    if (e instanceof NetError) {
+                        // Wi-Fi dropped, PC asleep, or Safari in the background: wait, then continue.
+                        if (++netTries > MAX_NET_RETRIES) {
+                            item.state = 'error';
+                            item.note = 'PC unreachable';
+                            render(item);
+                            return;
+                        }
+                        item.state = 'paused';
+                        item.note = 'PC unreachable, retrying…';
+                        render(item);
+                        checkConnection();
+                        await sleep(Math.min(15000, 1000 * 2 ** Math.min(netTries, 4)));
+                    } else if (e instanceof ReadError) {
+                        // iOS can't hand over the bytes yet (e.g. an iCloud original still downloading).
+                        if (++readTries > MAX_READ_RETRIES) {
+                            item.state = 'error';
+                            item.note = "iPhone couldn't read this file. Choose it again.";
+                            render(item);
+                            return;
+                        }
+                        item.state = 'waiting-icloud';
+                        item.note = 'waiting for iPhone…';
+                        render(item);
+                        await sleep(2000 * readTries);
+                    } else {
+                        item.state = 'error';
+                        item.note = e.message;
+                        render(item);
+                        return;
+                    }
+                }
+            }
+        }
+
+        async function run() {
+            if (running) return;
+            running = true;
+            setStatus('');
+            keepAwake(true);
+            renderSummary();
+            try {
+                let item;
+                while ((item = queue.find(i => i.state === 'waiting'))) {
+                    await processItem(item);
+                }
+            } finally {
+                running = false;
+                keepAwake(false);
+                renderSummary();
+                loadStats();
+            }
+            const sent = queue.filter(i => i.state === 'done').length;
+            const skipped = queue.filter(i => i.state === 'skipped').length;
+            const failed = queue.filter(i => i.state === 'error').length;
+            const parts = [];
+            if (sent) parts.push(`Uploaded ${sent} file(s)`);
+            if (skipped) parts.push(`${skipped} already on PC`);
+            if (failed) parts.push(`${failed} failed (tap Retry)`);
+            setStatus(failed ? 'error' : 'success', parts.join(' · ') || 'Nothing to upload');
+        }
+
+        function addFiles(files) {
+            if (!files.length) return;
+            if (!running) {
+                // Starting a new batch: clear out finished items from the last one.
+                for (let i = queue.length - 1; i >= 0; i--) {
+                    if (['done', 'skipped'].includes(queue[i].state)) {
+                        queue[i].el.remove();
+                        queue.splice(i, 1);
+                    }
+                }
+                setStatus('');
+            }
+            for (const file of files) {
+                // Files added mid-upload join the running queue; otherwise wait for the Upload button.
+                const item = { file, name: file.name || 'file', size: file.size, offset: 0, note: '', state: running ? 'waiting' : 'selected' };
+                queue.push(item);
+                render(item);
+            }
+            renderSummary();
+        }
+
+        uploadBtn.addEventListener('click', () => {
+            queue.filter(i => i.state === 'selected').forEach(i => { i.state = 'waiting'; render(i); });
+            run();
         });
 
-        // Drag and drop
+        // ---------- choosing files ----------
+        $('chooseBtn').addEventListener('click', () => {
+            pickerOpen = true;
+            fileInput.click();
+            // The picker sheet covers the page. This hint shows behind it while iPhone prepares iCloud items.
+            setTimeout(() => { if (pickerOpen) $('pickerModal').classList.add('show'); }, 400);
+        });
+
+        fileInput.addEventListener('change', () => {
+            pickerOpen = false;
+            closeModal('pickerModal');
+            addFiles(Array.from(fileInput.files || []));
+            fileInput.value = '';
+        });
+
+        fileInput.addEventListener('cancel', () => {
+            pickerOpen = false;
+            closeModal('pickerModal');
+        });
+
         uploadArea.addEventListener('dragover', (e) => {
             e.preventDefault();
             uploadArea.classList.add('dragover');
@@ -537,102 +994,28 @@
         uploadArea.addEventListener('drop', (e) => {
             e.preventDefault();
             uploadArea.classList.remove('dragover');
-            selectedFiles = Array.from(e.dataTransfer.files);
-            displayFiles();
+            addFiles(Array.from(e.dataTransfer.files));
         });
 
-        function formatFileSize(bytes) {
-            if (bytes === 0) return '0 Bytes';
-            const k = 1024;
-            const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-            const i = Math.floor(Math.log(bytes) / Math.log(k));
-            return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
-        }
-
-        function displayFiles() {
-            if (selectedFiles.length === 0) {
-                fileList.innerHTML = '';
-                uploadBtn.style.display = 'none';
-                selectedCount.textContent = '0';
-                return;
-            }
-
-            fileList.innerHTML = selectedFiles.map(file => `
-                <div class="file-item">
-                    <div class="file-info">
-                        <div class="file-name">${file.name}</div>
-                        <div class="file-size">${formatFileSize(file.size)}</div>
-                    </div>
-                </div>
-            `).join('');
-
-            uploadBtn.style.display = 'block';
-            selectedCount.textContent = selectedFiles.length;
-        }
-
-        uploadBtn.addEventListener('click', async () => {
-            if (selectedFiles.length === 0) return;
-
-            const formData = new FormData();
-            selectedFiles.forEach(file => {
-                formData.append('media', file);
-            });
-
-            uploadBtn.disabled = true;
-            progressBar.style.display = 'block';
-            status.className = 'status';
-            status.style.display = 'none';
-
-            try {
-                const xhr = new XMLHttpRequest();
-
-                xhr.upload.addEventListener('progress', (e) => {
-                    if (e.lengthComputable) {
-                        const percentComplete = (e.loaded / e.total) * 100;
-                        progressFill.style.width = percentComplete + '%';
-                    }
-                });
-
-                xhr.addEventListener('load', () => {
-                    if (xhr.status === 200) {
-                        const response = JSON.parse(xhr.responseText);
-                        status.className = 'status success';
-                        status.textContent = `Successfully uploaded ${response.count} file(s)`;
-                        status.style.display = 'block';
-                        selectedFiles = [];
-                        fileInput.value = '';
-                        displayFiles();
-                        loadStats();
-                    } else {
-                        throw new Error('Upload failed');
-                    }
-                    uploadBtn.disabled = false;
-                    progressBar.style.display = 'none';
-                    progressFill.style.width = '0%';
-                });
-
-                xhr.addEventListener('error', () => {
-                    status.className = 'status error';
-                    status.textContent = 'Upload failed. Please try again.';
-                    status.style.display = 'block';
-                    uploadBtn.disabled = false;
-                    progressBar.style.display = 'none';
-                    progressFill.style.width = '0%';
-                });
-
-                xhr.open('POST', '/upload');
-                xhr.send(formData);
-
-            } catch (error) {
-                console.error('Upload error:', error);
-                status.className = 'status error';
-                status.textContent = 'Upload failed. Please try again.';
-                status.style.display = 'block';
-                uploadBtn.disabled = false;
-                progressBar.style.display = 'none';
-                progressFill.style.width = '0%';
+        // ---------- resume triggers ----------
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+                checkConnection();
+                if (running) keepAwake(true);
+                wakeAll();   // continue now instead of waiting out the backoff
             }
         });
+        window.addEventListener('online', wakeAll);
+        window.addEventListener('beforeunload', (e) => {
+            if (running) { e.preventDefault(); e.returnValue = ''; }
+        });
+
+        if (!('wakeLock' in navigator) || !window.isSecureContext) {
+            $('tip').insertAdjacentHTML('beforeend', '<br>For big batches, set Auto-Lock to Never (Settings → Display &amp; Brightness).');
+        }
+
+        checkConnection();
+        loadStats();
     </script>
 </body>
 </html>
